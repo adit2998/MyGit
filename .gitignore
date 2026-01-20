@@ -1,0 +1,9 @@
+# Build artifacts
+mygit
+
+# Test repositories
+sandbox/
+sandbox/**
+
+# OS junk
+.DS_Store
