@@ -13,3 +13,5 @@ Run: clang hash_object.c -o hash_object \
   -lssl -lcrypto -lz
 
 ./hash_object hello.txt
+
+**To create trees**
