@@ -7,7 +7,7 @@ Basic project to build a clone of git to understand inner workings.
 
 **To generate and store blob object**
 
-Run: clang hash_object.c -o hash_git \
+Compile with: clang hash_object.c -o hash_git \
   -I/opt/homebrew/opt/openssl/include \
   -L/opt/homebrew/opt/openssl/lib \
   -lssl -lcrypto -lz
@@ -23,3 +23,37 @@ Run: clang hash_object.c -o hash_git \
 <!-- If it is a text file that contains "hello world", it will give "hello world" -->
 <!-- If it is a image/video/any other format, it will spit out binary. But they still the bytes of that file stored in memory -->
 ./hash_git cat-file <hash_id>
+
+
+**To generate and store trees**
+Compile with: clang tree.c -o tree
+
+<!-- This will create the tree object and return a hash of the tree -->
+./tree write-tree <folder-name>
+
+<!-- This will display the folder structure in readable format -->
+./tree ls-tree <hash_id>
+<!-- Eg. Folder structure is test
+                                - abc
+                                    - xyz
+                                        - h4.txt
+                                    - h2.txt
+                                    - h3.txt
+                                - def
+                                - h1.txt
+ -->
+
+<!-- It will return something like this: 
+    040000 tree 8efef893392c3e7f4331a94a6a4d6fce4ffb4a5c    abc
+    040000 tree e69de29bb2d1d6434b8b29ae775ad8c2e48c5391    def
+    100644 blob b17fd66e9727833a9bd4da8e678803e581a2f676    h1.txt
+-->
+
+<!--  
+    040000 - represents directory
+    100644 - represents file
+-->
+
+<!-- 
+    Running ./tree ls-tree 8efef893392c3e7f4331a94a6a4d6fce4ffb4a5c will give the tree for abc along with its sub directories and files.
+ -->
