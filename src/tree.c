@@ -4,245 +4,226 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <zlib.h>
 
-#define SHA1_BYTES 20
-#define SHA1_HEX 41
-#define OBJECTS_DIR "sandbox/.git/objects"
+#define HASH_OBJECT_CMD "./hash_object"   // Path to your Phase 2 binary
 
-// --------------------
-// Helpers
-// --------------------
-void hex_to_raw(const char *hex, unsigned char *out) {
-    for (int i = 0; i < 20; i++) {
-        sscanf(hex + 2*i, "%2hhx", &out[i]);
-    }
+typedef struct {
+    char *name;
+    char mode[8];  // 100644 or 040000
+    char hash[41]; // SHA1 hex
+    int is_dir;
+} TreeEntry;
+
+/* -------------------------
+   Lexicographic sort
+   ------------------------- */
+int cmp_entries(const void *a, const void *b) {
+    return strcmp(((TreeEntry *)a)->name, ((TreeEntry *)b)->name);
 }
 
-void raw_to_hex(const unsigned char *raw, char *hex) {
-    for (int i = 0; i < SHA1_BYTES; i++)
-        sprintf(hex + i*2, "%02x", raw[i]);
-    hex[40] = '\0';
-}
-
-// --------------------
-// Call existing hash_object
-// --------------------
-void hash_file(const char *path, unsigned char *out_hash) {
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "./hash_object \"%s\"", path);
+/* -------------------------
+   Run hash_object command and capture stdout
+   ------------------------- */
+void run_hash_object(const char *type, const char *path, char *hash_out) {
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "%s %s \"%s\"", HASH_OBJECT_CMD, type, path);
 
     FILE *fp = popen(cmd, "r");
-    if (!fp) { perror("popen"); exit(1); }
-
-    char hex[SHA1_HEX];
-    if (!fgets(hex, sizeof(hex), fp)) {
-        fprintf(stderr, "Failed to read hash for %s\n", path);
+    if (!fp) {
+        perror("popen");
         exit(1);
     }
 
+    if (fgets(hash_out, 41, fp) == NULL) {
+        fprintf(stderr, "Failed to get hash from %s\n", cmd);
+        pclose(fp);
+        exit(1);
+    }
+
+    // Remove trailing newline
+    size_t len = strlen(hash_out);
+    if (hash_out[len - 1] == '\n') hash_out[len - 1] = '\0';
+
     pclose(fp);
-    hex[40] = '\0';
-    hex_to_raw(hex, out_hash);
 }
 
-// --------------------
-// Tree structs
-// --------------------
-typedef struct {
-    char mode[7];
-    char name[256];
-    unsigned char sha1[SHA1_BYTES];
-} tree_entry;
-
-int should_ignore(const char *name) {
-    return strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || strcmp(name, ".git") == 0;
-}
-
-int tree_entry_cmp(const void *a, const void *b) {
-    return strcmp(((tree_entry*)a)->name, ((tree_entry*)b)->name);
-}
-
-// --------------------
-// Forward declarations
-// --------------------
-void write_tree_recursive(const char *dir_path, unsigned char out_sha1[SHA1_BYTES]);
-void write_tree_object(tree_entry *entries, size_t entry_count, unsigned char out_sha1[SHA1_BYTES]);
-
-// --------------------
-// Recursive tree creation
-// --------------------
-void write_tree_recursive(const char *dir_path, unsigned char out_sha1[SHA1_BYTES]) {
+/* -------------------------
+   Recursively build tree
+   ------------------------- */
+char *write_tree(const char *dir_path) {
     DIR *dir = opendir(dir_path);
-    if (!dir) { perror("opendir"); exit(1); }
+    if (!dir) {
+        perror("opendir");
+        exit(1);
+    }
 
-    tree_entry *entries = NULL;
-    size_t entry_count = 0;
-    struct dirent *ent;
+    TreeEntry *entries = NULL;
+    size_t count = 0;
+    struct dirent *entry;
 
-    while ((ent = readdir(dir)) != NULL) {
-        if (should_ignore(ent->d_name)) continue;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+        if (strcmp(entry->d_name, ".git") == 0) continue;
 
-        char full_path[1024];
-        snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, ent->d_name);
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", dir_path, entry->d_name);
 
         struct stat st;
-        if (lstat(full_path, &st) < 0) { perror("lstat"); exit(1); }
+        if (stat(path, &st) < 0) continue;
 
-        entries = realloc(entries, sizeof(tree_entry)*(entry_count+1));
-        tree_entry *e = &entries[entry_count++];
-        memset(e, 0, sizeof(tree_entry));
-        strcpy(e->name, ent->d_name);
+        TreeEntry te;
+        te.name = strdup(entry->d_name);
 
         if (S_ISDIR(st.st_mode)) {
-            strcpy(e->mode, "040000");
-            write_tree_recursive(full_path, e->sha1);
+            te.is_dir = 1;
+            strcpy(te.mode, "040000");
+            char *sub_hash = write_tree(path); // recurse
+            strcpy(te.hash, sub_hash);
+            free(sub_hash);
         } else if (S_ISREG(st.st_mode)) {
-            strcpy(e->mode, (st.st_mode & S_IXUSR) ? "100755" : "100644");
-            hash_file(full_path, e->sha1);
+            te.is_dir = 0;
+            strcpy(te.mode, "100644");
+            run_hash_object("hash-object", path, te.hash);
         } else {
-            entry_count--;
+            continue; // skip symlinks or special files
         }
+
+        entries = realloc(entries, sizeof(TreeEntry) * (count + 1));
+        entries[count++] = te;
     }
     closedir(dir);
 
-    write_tree_object(entries, entry_count, out_sha1);
-    free(entries);
-}
+    /* Sort lexicographically */
+    qsort(entries, count, sizeof(TreeEntry), cmp_entries);
 
-// --------------------
-// Write tree object using temporary file & hash_object
-// --------------------
-void write_tree_object(tree_entry *entries, size_t entry_count, unsigned char out_sha1[SHA1_BYTES]) {
-    qsort(entries, entry_count, sizeof(tree_entry), tree_entry_cmp);
-
-    // build content
-    size_t content_size = 0;
-    for (size_t i = 0; i < entry_count; i++)
-        content_size += strlen(entries[i].mode)+1 + strlen(entries[i].name)+1 + SHA1_BYTES;
-
-    unsigned char *content = malloc(content_size);
-    unsigned char *p = content;
-    for (size_t i = 0; i < entry_count; i++) {
-        int n = sprintf((char*)p, "%s %s", entries[i].mode, entries[i].name);
-        p += n + 1;
-        memcpy(p, entries[i].sha1, SHA1_BYTES);
-        p += SHA1_BYTES;
+    /* Create temporary file for tree content */
+    char tmp_file[] = "/tmp/treeXXXXXX";
+    int fd = mkstemp(tmp_file);
+    if (fd < 0) {
+        perror("mkstemp");
+        exit(1);
     }
-
-    char tmpfile[] = "/tmp/mygit_tree_XXXXXX";
-    int fd = mkstemp(tmpfile);
     FILE *f = fdopen(fd, "wb");
-    fwrite(content, 1, content_size, f);
+
+    for (size_t i = 0; i < count; i++) {
+        fprintf(f, "%s %s", entries[i].mode, entries[i].name);
+        fputc('\0', f);
+
+        // Convert hex hash to raw bytes
+        for (int j = 0; j < 20; j++) {
+            unsigned int byte;
+            sscanf(entries[i].hash + j * 2, "%2x", &byte);
+            fputc(byte, f);
+        }
+    }
     fclose(f);
 
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "./hash_object \"%s\"", tmpfile);
+    /* Hash the tree using hash_object */
+    char tree_hash[41];
+    run_hash_object("hash-object", tmp_file, tree_hash);
+    unlink(tmp_file); // remove temp file
+
+    for (size_t i = 0; i < count; i++) free(entries[i].name);
+    free(entries);
+
+    return strdup(tree_hash);
+}
+
+/* -------------------------
+   ls-tree using hash_object read-object
+   ------------------------- */
+void sha1_to_hex_bytes(const unsigned char *hash, char *hex) {
+    for (int i = 0; i < 20; i++) {
+        sprintf(hex + (i * 2), "%02x", hash[i]);
+    }
+    hex[40] = '\0';
+}
+
+void ls_tree(const char *hash_hex) {
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "%s read-object %s", HASH_OBJECT_CMD, hash_hex);
 
     FILE *fp = popen(cmd, "r");
-    if (!fp) { perror("popen"); exit(1); }
+    if (!fp) { perror("popen"); return; }
 
-    char hex[SHA1_HEX];
-    if (!fgets(hex, sizeof(hex), fp)) { fprintf(stderr, "Failed to hash tree\n"); exit(1); }
+    unsigned char buf[65536];
+    size_t n = fread(buf, 1, sizeof(buf), fp);
     pclose(fp);
-    remove(tmpfile);
 
-    hex[40] = '\0';
-    hex_to_raw(hex, out_sha1);
-    free(content);
-}
+    // Skip header "tree <size>\0"
+    size_t i = 0;
+    while (i < n && buf[i] != '\0') i++;
+    i++; // move past '\0' to start of entries
 
-// --------------------
-// LS-TREE: fully functional
-// --------------------
-void ls_tree(const unsigned char sha1[SHA1_BYTES]) {
-    char hex[SHA1_HEX];
-    raw_to_hex(sha1, hex);
+    while (i < n) {
+        // Read mode
+        char mode[8];
+        size_t j = 0;
+        while (i < n && buf[i] != ' ') mode[j++] = buf[i++];
+        mode[j] = '\0';
+        i++; // skip space
 
-    // build object path
-    char path[128];
-    snprintf(path, sizeof(path), "%s/%.2s/%s", OBJECTS_DIR, hex, hex+2);
+        // Read name
+        char name[256];
+        j = 0;
+        while (i < n && buf[i] != '\0') name[j++] = buf[i++];
+        name[j] = '\0';
+        i++; // skip NULL
 
-    FILE *f = fopen(path, "rb");
-    if (!f) { perror("fopen"); return; }
+        // Read 20-byte SHA1
+        if (i + 20 > n) break;
+        unsigned char sha_bytes[20];
+        memcpy(sha_bytes, buf + i, 20);
+        i += 20;
 
-    // read compressed
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
+        char hash_str[41];
+        sha1_to_hex_bytes(sha_bytes, hash_str);
 
-    unsigned char *compressed = malloc(sz);
-    fread(compressed, 1, sz, f);
-    fclose(f);
+        // Determine type
+        const char *type = (strcmp(mode, "040000") == 0) ? "tree" : "blob";
 
-    // decompress
-    unsigned char buf[1024*1024]; // 1MB max
-    uLongf buflen = sizeof(buf);
-    uncompress(buf, &buflen, compressed, sz);
-    free(compressed);
-
-    // skip header "tree <size>\0"
-    unsigned char *p = buf;
-    while (*p != 0) p++;
-    p++;
-
-    // parse entries
-    unsigned char *end = buf + buflen;
-    while (p < end) {
-        char mode[8], name[256];
-        int i = 0;
-        while (*p != ' ') mode[i++] = *p++;
-        mode[i] = '\0';
-        p++;
-
-        i = 0;
-        while (*p != 0) name[i++] = *p++;
-        name[i] = '\0';
-        p++;
-
-        unsigned char sha[SHA1_BYTES];
-        memcpy(sha, p, SHA1_BYTES);
-        p += SHA1_BYTES;
-
-        char shahex[SHA1_HEX];
-        raw_to_hex(sha, shahex);
-
-        const char *type = strcmp(mode, "040000")==0 ? "tree" : "blob";
-        printf("%s %s %s\t%s\n", mode, type, shahex, name);
+        printf("%s %s %s\t%s\n", mode, type, hash_str, name);
     }
 }
 
-// --------------------
-// Commands
-// --------------------
-void cmd_write_tree() {
-    unsigned char sha1[SHA1_BYTES];
-    write_tree_recursive(".", sha1);
+/* -------------------------
+   Main
+   ------------------------- */
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr,
+            "Usage:\n"
+            "  %s hash-object <file>\n"
+            "  %s read-object <hash>\n"
+            "  %s cat-file <hash>\n"
+            "  %s write-tree [dir]\n"
+            "  %s ls-tree <tree-hash>\n",
+            argv[0], argv[0], argv[0], argv[0], argv[0]);
+        return 1;
+    }
 
-    char hex[SHA1_HEX];
-    raw_to_hex(sha1, hex);
-    printf("Root tree hash: %s\n", hex);
-}
-
-void cmd_ls_tree(const char *hex_hash) {
-    unsigned char sha1[SHA1_BYTES];
-    hex_to_raw(hex_hash, sha1);
-    ls_tree(sha1);
-}
-
-// --------------------
-// main
-// --------------------
-int main(int argc, char *argv[]) {
-    if (argc < 2) { fprintf(stderr, "usage: mygit <command> [args]\n"); return 1; }
-
-    if (strcmp(argv[1], "write-tree") == 0) { cmd_write_tree(); return 0; }
-    if (strcmp(argv[1], "ls-tree") == 0) {
-        if (argc != 3) { fprintf(stderr, "usage: mygit ls-tree <tree-hash>\n"); return 1; }
-        cmd_ls_tree(argv[2]);
+    if (strcmp(argv[1], "write-tree") == 0) {
+        const char *dir = argc >= 3 ? argv[2] : ".";
+        char *tree_hash = write_tree(dir);
+        printf("%s\n", tree_hash);
+        free(tree_hash);
+        return 0;
+    } else if (strcmp(argv[1], "ls-tree") == 0) {
+        if (argc != 3) {
+            fprintf(stderr, "Usage: %s ls-tree <tree-hash>\n", argv[0]);
+            return 1;
+        }
+        ls_tree(argv[2]);
         return 0;
     }
 
-    fprintf(stderr, "unknown command: %s\n", argv[1]);
-    return 1;
+    // Pass through to original hash_object commands
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "%s", HASH_OBJECT_CMD);
+    for (int i = 1; i < argc; i++) {
+        strcat(cmd, " ");
+        strcat(cmd, argv[i]);
+    }
+    system(cmd);
+    return 0;
 }
