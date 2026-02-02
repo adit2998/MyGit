@@ -62,9 +62,16 @@ Compile with: clang tree.c -o tree
 **To generate and store commits**
 Compile with: clang commit.c -o commit
 
-<!-- This will create hash of commit file and store the commit -->
+<!-- Phase 4 -->
 <!-- This will create a commit file (with references to a tree and parent commit), hash it, store it in .git/objects -->
 ./commit <tree_hash> -m "Initial commit"
 
 <!-- The object can be read as usual with this command -->
 ./hash_object read-object <commit_id>
+
+<!-- Phase 5 -->
+<!-- This will create an entry in the .git/refs/heads/master (the branch name can be anything) --> 
+Compile with: clang commit_p5.c -o commit_p5
+./commit_p5 8efef893392c3e7f4331a94a6a4d6fce4ffb4a5c -m "First commit" 
+<!-- This will return a commit id -->
+<!-- This commit id will be stored in the .git/refs/heads/master file. Can verify the contents of the file -->
